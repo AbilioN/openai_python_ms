@@ -42,6 +42,7 @@ class OpenAIWorker:
         
         # Queue names
         self.request_queue = 'lestjam_database_openai_requests'  # Fila correta do Laravel
+        self.response_queue = 'lestjam_database_openai_responses'  # Nova fila para respostas
         self.response_prefix = 'openai_response:'
         self.status_prefix = 'openai_status:'
         
@@ -129,10 +130,27 @@ class OpenAIWorker:
         response_data['timestamp'] = time.time()
         response_data['status'] = 'completed'
         
+        # Salvar resposta com TTL (5 minutos)
         response_key = f"{self.response_prefix}{request_id}"
-        self.redis_client.setex(response_key, 300, json.dumps(response_data))  # Expire in 5 minutes
+        self.redis_client.setex(response_key, 300, json.dumps(response_data))
+        
+        # PUBLICAR NA FILA DE RESPOSTA para o Laravel escutar
+        response_for_laravel = {
+            'id': request_id,
+            'response': response_data.get('response', ''),
+            'model': response_data.get('model', ''),
+            'usage': response_data.get('usage', {}),
+            'timestamp': time.time(),
+            'status': 'completed',
+            'source': 'python_worker'
+        }
+        
+        # Adicionar à fila de resposta (Laravel escuta aqui)
+        self.redis_client.lpush(self.response_queue, json.dumps(response_for_laravel))
         
         logger.info(f"Response sent to Redis: {response_key}")
+        logger.info(f"Response published to queue: {self.response_queue}")
+        logger.info(f"Laravel can now listen to: {self.response_queue}")
     
     def get_request_status(self, request_id: str) -> Dict[str, Any]:
         """Get current status of a request"""
@@ -194,8 +212,14 @@ class OpenAIWorker:
                         # Update status to completed
                         logger.info(f"✅ Processamento concluído com sucesso")
                         self.update_status(request_id, 'completed', 'Request processed successfully')
-                        # Send response back
-                        self.send_response(request_id, result)
+                        
+                        # Enviar resposta usando ambos os métodos
+                        self.send_response(request_id, result)  # Fila de resposta
+                        self.publish_response(request_id, result)  # Pub/Sub
+                        
+                        logger.info(f"🎉 Resposta enviada por ambos os métodos!")
+                        logger.info(f"   📤 Fila: {self.response_queue}")
+                        logger.info(f"   📡 Canal: openai_response_channel")
                     
                 else:
                     # No message, continue loop
@@ -209,6 +233,28 @@ class OpenAIWorker:
                 logger.error(f"💥 Erro inesperado no worker loop: {e}")
                 logger.error(f"📋 Traceback completo:", exc_info=True)
                 time.sleep(1)
+
+    def publish_response(self, request_id: str, response_data: Dict[str, Any]):
+        """Publish response using Redis pub/sub (alternative method)"""
+        channel = f"openai_response_channel"
+        
+        message = {
+            'type': 'openai_response',
+            'request_id': request_id,
+            'response': response_data.get('response', ''),
+            'model': response_data.get('model', ''),
+            'usage': response_data.get('usage', {}),
+            'timestamp': time.time(),
+            'status': 'completed'
+        }
+        
+        # Publicar no canal (Laravel pode se inscrever aqui)
+        self.redis_client.publish(channel, json.dumps(message))
+        
+        logger.info(f"Response published to channel: {channel}")
+        logger.info(f"Laravel can subscribe to: {channel}")
+        
+        return channel
 
 def create_openai_request(message: str, model: str = 'gpt-3.5-turbo', 
                          max_tokens: int = 150, temperature: float = 0.7,
