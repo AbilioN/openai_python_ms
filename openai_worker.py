@@ -61,6 +61,8 @@ class OpenAIWorker:
             max_tokens = message_data.get('max_tokens', 150)
             temperature = message_data.get('temperature', 0.7)
             system_prompt = message_data.get('system_prompt', 'You are a helpful assistant in a chat application.')
+            chat_id = message_data.get('chat_id')  # Extrair chat_id
+            user_id = message_data.get('user_id')  # Extrair user_id também
             
             logger.info(f"📝 Parâmetros extraídos:")
             logger.info(f"   💬 Mensagem: {user_message}")
@@ -68,6 +70,8 @@ class OpenAIWorker:
             logger.info(f"   🔢 Max tokens: {max_tokens}")
             logger.info(f"   🌡️ Temperatura: {temperature}")
             logger.info(f"   ⚙️ System prompt: {system_prompt}")
+            logger.info(f"   💭 Chat ID: {chat_id}")
+            logger.info(f"   👤 User ID: {user_id}")
             
             logger.info(f"🚀 Chamando API OpenAI...")
             
@@ -96,7 +100,9 @@ class OpenAIWorker:
                     'completion_tokens': response.usage.completion_tokens,
                     'total_tokens': response.usage.total_tokens
                 },
-                'finish_reason': response.choices[0].finish_reason
+                'finish_reason': response.choices[0].finish_reason,
+                'chat_id': chat_id,  # Incluir chat_id no resultado
+                'user_id': user_id    # Incluir user_id no resultado
             }
             
             logger.info(f"📤 Resposta gerada: {ai_response[:100]}...")
@@ -110,7 +116,7 @@ class OpenAIWorker:
                 'status': 'failed'
             }
     
-    def update_status(self, request_id: str, status: str, details: str = None):
+    def update_status(self, request_id: str, status: str, details: str = None, chat_id: str = None, user_id: str = None):
         """Update request status in Redis"""
         status_data = {
             'id': request_id,
@@ -118,6 +124,12 @@ class OpenAIWorker:
             'timestamp': time.time(),
             'details': details
         }
+        
+        # Incluir chat_id e user_id se disponíveis
+        if chat_id is not None:
+            status_data['chat_id'] = chat_id
+        if user_id is not None:
+            status_data['user_id'] = user_id
         
         status_key = f"{self.status_prefix}{request_id}"
         self.redis_client.setex(status_key, 300, json.dumps(status_data))  # Expire in 5 minutes
@@ -137,6 +149,8 @@ class OpenAIWorker:
         # PUBLICAR NA FILA DE RESPOSTA para o Laravel escutar
         response_for_laravel = {
             'id': request_id,
+            'chat_id': response_data.get('chat_id'),  # Incluir chat_id
+            'user_id': response_data.get('user_id'),  # Incluir user_id
             'response': response_data.get('response', ''),
             'model': response_data.get('model', ''),
             'usage': response_data.get('usage', {}),
@@ -194,10 +208,12 @@ class OpenAIWorker:
                         continue
                     
                     request_id = data.get('id', f"req_{int(time.time())}")
+                    chat_id = data.get('chat_id')  # Extrair chat_id para usar no status
+                    user_id = data.get('user_id')  # Extrair user_id para usar no status
                     logger.info(f"🆔 Processando requisição OpenAI: {request_id}")
                     
                     # Update status to processing
-                    self.update_status(request_id, 'processing', 'Request received and being processed')
+                    self.update_status(request_id, 'processing', 'Request received and being processed', chat_id, user_id)
                     
                     # Process the message
                     logger.info(f"🚀 Iniciando processamento da mensagem...")
@@ -207,11 +223,11 @@ class OpenAIWorker:
                     if 'error' in result:
                         # Update status to failed
                         logger.error(f"❌ Falha no processamento: {result['error']}")
-                        self.update_status(request_id, 'failed', result['error'])
+                        self.update_status(request_id, 'failed', result['error'], chat_id, user_id)
                     else:
                         # Update status to completed
                         logger.info(f"✅ Processamento concluído com sucesso")
-                        self.update_status(request_id, 'completed', 'Request processed successfully')
+                        self.update_status(request_id, 'completed', 'Request processed successfully', chat_id, user_id)
                         
                         # Enviar resposta usando ambos os métodos
                         self.send_response(request_id, result)  # Fila de resposta
@@ -241,6 +257,8 @@ class OpenAIWorker:
         message = {
             'type': 'openai_response',
             'request_id': request_id,
+            'chat_id': response_data.get('chat_id'),  # Incluir chat_id
+            'user_id': response_data.get('user_id'),  # Incluir user_id
             'response': response_data.get('response', ''),
             'model': response_data.get('model', ''),
             'usage': response_data.get('usage', {}),
@@ -258,7 +276,7 @@ class OpenAIWorker:
 
 def create_openai_request(message: str, model: str = 'gpt-3.5-turbo', 
                          max_tokens: int = 150, temperature: float = 0.7,
-                         system_prompt: str = None) -> str:
+                         system_prompt: str = None, chat_id: str = None, user_id: str = None) -> str:
     """
     Helper function to create an OpenAI request in Redis
     Returns the request ID
@@ -284,6 +302,12 @@ def create_openai_request(message: str, model: str = 'gpt-3.5-turbo',
         'temperature': temperature,
         'timestamp': time.time()
     }
+    
+    # Incluir chat_id e user_id se fornecidos
+    if chat_id is not None:
+        request_data['chat_id'] = chat_id
+    if user_id is not None:
+        request_data['user_id'] = user_id
     
     if system_prompt:
         request_data['system_prompt'] = system_prompt
